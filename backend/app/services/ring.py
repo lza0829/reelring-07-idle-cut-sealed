@@ -111,6 +111,14 @@ def push_frame(conn, camera_id: int):
 
 
 def power_cut(conn, camera_id: int):
+    """掉电。
+
+    本台正有在写段时：只打在写段，打成空洞，索引仍未提交（这一打法不在本单改动）。
+    本台没有在写段（空闲掉电）时，只听一种：把本台序号最大的那段已封口
+    打成空洞，对应索引不再是已提交；更早的封口一概不动。文件状态与索引、
+    掉电痕在同一事务内要么一起变、要么一起不变。本台连已封口都没有时，
+    只加一条痕，segment_id 留空。
+    """
     camera(conn, camera_id)
     seg = open_segment(conn, camera_id)
     if seg:
@@ -119,8 +127,28 @@ def power_cut(conn, camera_id: int):
         result = "在写片段变成空洞，索引仍未提交"
         seg_id = seg["id"]
     else:
-        result = "没有在写片段"
-        seg_id = None
+        latest_sealed = conn.execute(
+            """SELECT * FROM segments
+               WHERE camera_id=? AND state='已封口'
+               ORDER BY seq DESC, id DESC LIMIT 1""",
+            (camera_id,),
+        ).fetchone()
+        if latest_sealed:
+            # 文件与索引一起翻转，帧数等其余字段原样保留
+            conn.execute(
+                "UPDATE segments SET state='空洞', index_state='作废' WHERE id=?",
+                (latest_sealed["id"],),
+            )
+            conn.execute(
+                "UPDATE index_lines SET state='作废', at=? WHERE segment_id=? AND state='已提交'",
+                (now_iso(), latest_sealed["id"]),
+            )
+            result = "空闲掉电：最近封口片段变成空洞，索引同步作废"
+            seg_id = latest_sealed["id"]
+        else:
+            # 没有在写段、也没有已封口：只加一条痕，别的一概不动
+            result = "空闲掉电：无在写也无封口，仅记录掉电"
+            seg_id = None
     cur = conn.execute(
         "INSERT INTO power_cuts(camera_id, segment_id, result, at) VALUES (?,?,?,?)",
         (camera_id, seg_id, result, now_iso()),
